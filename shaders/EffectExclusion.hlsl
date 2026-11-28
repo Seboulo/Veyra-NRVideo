@@ -10,6 +10,8 @@ Texture2D<float4> hudMask : register(t3);
 RWTexture2D<float4> outputTex : register(u0);
 RWTexture2D<float4> uiTex : register(u1);
 Texture2D<float> fgMask : register(t8);   // FgMask.hlsl, grid extent: 1 = show the real frame
+Texture2D<float4> haloField : register(t9);   // HaloBackground (1/8 grid): xy background vector, work pixels
+Texture2D<float4> haloAlpha : register(t10);  // HaloMorph mean of HaloMask (half size): x covered, y uncovered
 SamplerState linearClamp : register(s1);
 cbuffer Constants : register(b0) {
     uint width, height;
@@ -19,7 +21,7 @@ cbuffer Constants : register(b0) {
     float4 regions[4];
     uint4 hudBounds;
 };
-static const uint WriteUi=1, Generated=2, WriteReal=4, HasHud=8, HistoryValid=16, HasFgMask=32;
+static const uint WriteUi=1, Generated=2, WriteReal=4, HasHud=8, HistoryValid=16, HasFgMask=32, HasHalo=64;
 float3 decodeSrgb(float3 value) {
     return select(value<=0.04045,value/12.92,pow((max(value,0)+0.055)/1.055,2.4));
 }
@@ -73,6 +75,22 @@ void main(uint3 id : SV_DispatchThreadID) {
             layer=float4(enhanced.rgb*alpha,alpha);
         }
         layer=layer*(1-fgWeight)+float4(held,1)*fgWeight;
+        // Halo fix (VEYRA_TEST_HALO): beside the still character during a fast camera turn, XeSS blends
+        // the previous frame fetched one way and the current frame fetched the other way; on the side
+        // the background goes behind the character the current fetch hits the character and the
+        // generated frame shows a translucent copy of it (a second face). Replace that band with the
+        // previous frame alone (x), and the opposite band with the current frame alone (y).
+        if((flags&HasHalo)!=0&&(flags&HistoryValid)!=0) {
+            const float2 uv=pixel/float2(size);
+            const float2 a=haloAlpha.SampleLevel(linearClamp,uv,0).xy;
+            const float total=a.x+a.y;
+            if(total>0) {
+                const float2 offset=haloField.SampleLevel(linearClamp,uv,0).xy*0.5/float2(size);
+                const float3 previousFetch=heldTex.SampleLevel(linearClamp,uv+offset,0).rgb;
+                const float3 currentFetch=enhancedTex.SampleLevel(linearClamp,uv-offset,0).rgb;
+                layer=layer*(1-total)+float4(previousFetch*a.x+currentFetch*a.y,total);
+            }
+        }
         // Local fallback (VEYRA_TEST_FG_MASK): where the flow is unreliable the real frame covers
         // the generated one, feathered by the bilinear upsampling of the grid mask.
         if((flags&HasFgMask)!=0) {

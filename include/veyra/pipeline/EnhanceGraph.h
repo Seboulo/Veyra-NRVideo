@@ -1024,6 +1024,10 @@ private:
     // edges), FidelityFX, densify, the camera motion and the flow adaptations are skipped
     // (process()). amdOfStale_: FidelityFX skipped at least one frame, so its own history is old.
     bool rifeLean_=false,amdOfStale_=false;
+    // VEYRA_TEST_HALO=1 (with RIFE flow and XeSS): the halo fix beside a still character during fast
+    // camera turns (RifeFlow::enableHalo, Halo*.hlsl), laid into XeSS's UI layer by EffectExclusion.
+    bool haloRequested_=false;
+    bool haloValid_=false;   // the fix was computed for the frame being composed
     int rifeLeanLogged_=-1;
     // NVOF backward output (previous->current) for the refinement's forward-backward check
     // (uncovered background). Only with flowRefine_; VEYRA_TEST_FLOW_CONSISTENCY=0 leaves

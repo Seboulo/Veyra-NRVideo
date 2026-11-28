@@ -538,6 +538,32 @@ struct RifeFlow::Impl {
     std::array<D3D12_RESOURCE_STATES, 3> edgeStates{};
     pipeline::ComputePass edge, edgeFilter;
     ComPtr<ID3D12DescriptorHeap> edgeStaging;
+    // Halo fix (enableHalo, VEYRA_TEST_HALO): a fixed list of dispatches built once (runHalo).
+    struct HaloStep {
+        pipeline::ComputePass* pass = nullptr;
+        UINT srv = 0, uav = 0;
+        std::array<uint32_t, 12> constants{};
+        uint32_t groupsX = 1, groupsY = 1;
+        std::vector<ID3D12Resource*> reads, writes;
+    };
+    bool halo = false;
+    std::vector<ComPtr<ID3D12Resource>> haloTextures;
+    std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> haloStates;
+    pipeline::ComputePass hVectors, hCamera, hStill, hMorph, hBackground, hHalf, hLocal, hObject, hSplat, hMask;
+    ComPtr<ID3D12DescriptorHeap> haloStaging;
+    std::vector<HaloStep> haloSteps;
+    ID3D12Resource* haloFieldTexture = nullptr;
+    ID3D12Resource* haloAlphaTexture = nullptr;
+    void haloTransition(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES state) {
+        const auto it = haloStates.find(r);
+        if (it == haloStates.end() || it->second == state) return;   // graph-owned inputs, the flow tensor
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = it->second; b.Transition.StateAfter = state;
+        list->ResourceBarrier(1, &b);
+        it->second = state;
+    }
 
     bool check(OrtStatus* s, const char* what) {
         if (!s) return true;
@@ -765,6 +791,184 @@ bool RifeFlow::convert(ID3D12GraphicsCommandList* list) {
     return true;
 }
 
+bool RifeFlow::enableHalo(float hudTop, float hudBottom) {
+    auto& p = *p_;
+    if (!p.ok) return false;
+    if (p.inputW != p.motionW || p.inputH != p.motionH) {
+        log::error("rife-flow", "halo fix: needs the flow inputs at the motion size");
+        return false;
+    }
+    // Grids: Q = RIFE flow (1/4), E = 1/8, H = 1/2 of the motion (work) size.
+    const uint32_t qw = p.flowW, qh = p.flowH, ew = std::max(1u, qw / 2), eh = std::max(1u, qh / 2);
+    const uint32_t hw = p.motionW / 2, hh = p.motionH / 2;
+    bool allocated = true;
+    auto texture = [&](uint32_t w, uint32_t h, DXGI_FORMAT format) -> ID3D12Resource* {
+        auto t = pipeline::makeTexture(p.device, w, h, format, true);
+        if (!t) { allocated = false; return nullptr; }
+        p.haloStates[t.Get()] = D3D12_RESOURCE_STATE_COMMON;
+        p.haloTextures.push_back(t);
+        return t.Get();
+    };
+    const auto F32 = DXGI_FORMAT_R32G32B32A32_FLOAT, F16 = DXGI_FORMAT_R16G16B16A16_FLOAT, U8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto* vectors = texture(qw, qh, F32);
+    auto* camera = texture(1, 1, F32);
+    auto* stillRaw = texture(qw, qh, U8); auto* stillTmp = texture(qw, qh, U8); auto* still = texture(qw, qh, U8);
+    auto* nearTmp = texture(qw, qh, U8); auto* stillNear = texture(qw, qh, U8);
+    auto* bg1 = texture(ew, eh, F16); auto* bg2 = texture(ew, eh, F16); auto* field = texture(ew, eh, F16);
+    auto* currentHalf = texture(hw, hh, U8); auto* previousHalf = texture(hw, hh, U8);
+    auto* picked = texture(hw, hh, U8); auto* shift = texture(hw, hh, F16);
+    auto* localTmp = texture(hw, hh, U8); auto* local = texture(hw, hh, U8); auto* objects = texture(hw, hh, U8);
+    auto* growTmp = texture(hw, hh, U8); auto* grown = texture(hw, hh, U8);
+    auto* limbCore = texture(hw, hh, U8); auto* limbTmp = texture(qw, qh, U8); auto* limbs = texture(qw, qh, U8);
+    auto* middleRaw = texture(hw, hh, U8); auto* middleA = texture(hw, hh, U8); auto* middleB = texture(hw, hh, U8);
+    auto* middleC = texture(hw, hh, U8); auto* middle = texture(hw, hh, U8);
+    auto* mask = texture(hw, hh, U8); auto* alpha = texture(hw, hh, U8);
+    if (!allocated) { log::error("rife-flow", "halo fix: texture allocation failed"); return false; }
+
+    // Rows between the HUD bands (centres within [hudTop, hudBottom]).
+    auto rows = [&](uint32_t n, uint32_t& begin, uint32_t& end) {
+        begin = n; end = 0;
+        for (uint32_t y = 0; y < n; ++y) {
+            const float c = (float(y) + 0.5f) / float(n);
+            if (c >= hudTop && c <= hudBottom) { begin = std::min(begin, y); end = y + 1; }
+        }
+        if (end <= begin) begin = end = 0;
+    };
+    uint32_t qRowBegin = 0, qRowEnd = 0, hRowBegin = 0, hRowEnd = 0;
+    rows(qh, qRowBegin, qRowEnd); rows(hh, hRowBegin, hRowEnd);
+    auto bits = [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; };
+    // Tuned at 2560x1440 on Sebastien's 28/11 OBS frames (XeSS, version finale): still = shorter
+    // than 35 % of the camera vector; off below 40 work pixels of camera motion per frame.
+    const float minimumLength = 40.f * float(p.motionW) / 2560.f;
+
+    struct View { ID3D12Resource* resource; DXGI_FORMAT format; bool raw = false; };
+    struct Plan { Impl::HaloStep step; std::vector<View> srvs, uavs; };
+    std::vector<Plan> plans;
+    auto add = [&](pipeline::ComputePass& pass, std::initializer_list<uint32_t> c, uint32_t w, uint32_t h, uint32_t tile,
+                   std::vector<View> srvs, std::vector<View> uavs) {
+        Plan plan;
+        plan.step.pass = &pass;
+        std::copy(c.begin(), c.end(), plan.step.constants.begin());
+        plan.step.groupsX = (w + tile - 1) / tile; plan.step.groupsY = (h + tile - 1) / tile;
+        for (auto& v : srvs) if (v.resource) plan.step.reads.push_back(v.resource);
+        for (auto& v : uavs) if (v.resource && !v.raw) plan.step.writes.push_back(v.resource);
+        plan.srvs = std::move(srvs); plan.uavs = std::move(uavs);
+        plans.push_back(std::move(plan));
+    };
+    auto morph = [&](ID3D12Resource* in, uint32_t inW, uint32_t inH, ID3D12Resource* out, uint32_t w, uint32_t h,
+                     int rx, int ry, uint32_t op, uint32_t down) {
+        add(p.hMorph, {w, h, inW, inH, uint32_t(rx), uint32_t(ry), op, down}, w, h, 16, {{in, U8}}, {{out, U8}});
+    };
+    enum : uint32_t { Min = 0, Max = 1, Mean = 2 };
+    // 1-3: vectors on the flow grid, camera vector, screen-still mask (opened 3x3) and its 8-px dilation.
+    add(p.hVectors, {qw, qh, p.pw, p.ph, bits(float(p.motionW) / float(qw)), bits(float(p.motionH) / float(qh)), 3, 0}, qw, qh, 16,
+        {{nullptr, F32}}, {{p.flow.buffer.Get(), DXGI_FORMAT_UNKNOWN, true}, {vectors, F32}});
+    add(p.hCamera, {qw, qRowBegin, qRowEnd, bits(minimumLength), 0, 0, 0, 0}, 1, 1, 1, {{vectors, F32}}, {{camera, F32}});
+    add(p.hStill, {qw, qh, bits(.35f), 0, 0, 0, 0, 0}, qw, qh, 16, {{vectors, F32}, {camera, F32}}, {{stillRaw, U8}});
+    morph(stillRaw, qw, qh, stillTmp, qw, qh, 1, 1, Min, 1);
+    morph(stillTmp, qw, qh, still, qw, qh, 1, 1, Max, 1);
+    morph(still, qw, qh, nearTmp, qw, qh, 8, 0, Max, 1);
+    morph(nearTmp, qw, qh, stillNear, qw, qh, 0, 8, Max, 1);
+    // 4: local background vector (31x31 on the 1/8 grid) and the area within ~120 px of the character.
+    add(p.hBackground, {ew, eh, qw, qh, 0, 15, bits(.05f), 0}, ew, eh, 16, {{vectors, F32}, {still, U8}}, {{bg1, F16}});
+    add(p.hBackground, {ew, eh, ew, eh, 1, 15, bits(.05f), 0}, ew, eh, 16, {{bg1, F16}, {nullptr, U8}}, {{bg2, F16}});
+    add(p.hBackground, {ew, eh, ew, eh, 2, 15, bits(.05f), 0}, ew, eh, 16, {{bg2, F16}, {camera, F32}}, {{field, F16}});
+    // 5: half-size frames, the parts of the character the flow missed (opened 3x3), object masks.
+    add(p.hHalf, {hw, hh, p.inputW, p.inputH, 0, 0, 0, 0}, hw, hh, 16,
+        {{p.currentColor, DXGI_FORMAT_B8G8R8A8_UNORM}, {p.previousColor, DXGI_FORMAT_B8G8R8A8_UNORM}}, {{currentHalf, U8}, {previousHalf, U8}});
+    add(p.hLocal, {hw, hh, hRowBegin, hRowEnd, bits(.5f), bits(.04f), ew, eh, qw, qh, 0, 0}, hw, hh, 16,
+        {{currentHalf, U8}, {previousHalf, U8}, {still, U8}, {field, F16}, {camera, F32}}, {{picked, U8}, {shift, F16}});
+    morph(picked, hw, hh, localTmp, hw, hh, 1, 1, Min, 1);
+    morph(localTmp, hw, hh, local, hw, hh, 1, 1, Max, 1);
+    add(p.hObject, {hw, hh, qw, qh, 0, 0, 0, 0}, hw, hh, 16, {{local, U8}, {still, U8}, {stillNear, U8}}, {{objects, U8}});
+    // 6: objects grown 7 half pixels; limbs eroded 3x3 then grown 10 flow pixels.
+    morph(objects, hw, hh, growTmp, hw, hh, 7, 0, Max, 1);
+    morph(growTmp, hw, hh, grown, hw, hh, 0, 7, Max, 1);
+    morph(objects, hw, hh, limbCore, hw, hh, 1, 1, Min, 1);
+    morph(limbCore, hw, hh, limbTmp, qw, qh, 10, 0, Max, 2);
+    morph(limbTmp, qw, qh, limbs, qw, qh, 0, 10, Max, 1);
+    // 7: the character at the middle time: splat, close 3x3, grow 8.
+    add(p.hSplat, {hw, hh, qw, qh, 0, 0, 0, 0}, hw, hh, 16, {{objects, U8}, {shift, F16}, {vectors, F32}}, {{middleRaw, U8}});
+    add(p.hSplat, {hw, hh, qw, qh, 1, 0, 0, 0}, hw, hh, 16, {{objects, U8}, {shift, F16}, {vectors, F32}}, {{middleRaw, U8}});
+    morph(middleRaw, hw, hh, middleA, hw, hh, 1, 1, Max, 1);
+    morph(middleA, hw, hh, middleB, hw, hh, 1, 1, Min, 1);
+    morph(middleB, hw, hh, middleC, hw, hh, 8, 0, Max, 1);
+    morph(middleC, hw, hh, middle, hw, hh, 0, 8, Max, 1);
+    // 8: covered / uncovered bands, feathered 3x3.
+    add(p.hMask, {hw, hh, hRowBegin, hRowEnd, ew, eh, qw, qh}, hw, hh, 16,
+        {{grown, U8}, {middle, U8}, {limbs, U8}, {field, F16}, {camera, F32}}, {{mask, U8}});
+    morph(mask, hw, hh, alpha, hw, hh, 1, 1, Mean, 1);
+
+    // Passes sized for their steps, then the views.
+    std::unordered_map<pipeline::ComputePass*, UINT> slots;
+    UINT stagingCount = 0;
+    for (const auto& plan : plans) { slots[plan.step.pass] += UINT(plan.srvs.size() + plan.uavs.size()); stagingCount += UINT(plan.srvs.size()); }
+    std::vector<uint8_t> cs;
+    auto create = [&](pipeline::ComputePass& pass, const char* shader, UINT srvCount, UINT uavCount, UINT constants, bool samplers) {
+        return pass.loadShader(shader, cs) && pass.create(p.device, cs, std::max(1u, slots[&pass]), srvCount, uavCount, constants, 0, samplers);
+    };
+    if (!create(p.hVectors, "HaloVectors.dxil", 1, 2, 8, false) || !create(p.hCamera, "HaloCamera.dxil", 1, 1, 8, false) ||
+        !create(p.hStill, "HaloStill.dxil", 2, 1, 8, false) || !create(p.hMorph, "HaloMorph.dxil", 1, 1, 8, false) ||
+        !create(p.hBackground, "HaloBackground.dxil", 2, 1, 8, false) || !create(p.hHalf, "HaloHalf.dxil", 2, 2, 8, false) ||
+        !create(p.hLocal, "HaloLocal.dxil", 5, 2, 12, true) || !create(p.hObject, "HaloObject.dxil", 3, 1, 8, false) ||
+        !create(p.hSplat, "HaloSplat.dxil", 3, 1, 8, false) || !create(p.hMask, "HaloMask.dxil", 5, 1, 8, false)) {
+        log::error("rife-flow", "halo fix: shader or pipeline creation failed");
+        return false;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = std::max(1u, stagingCount); hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (FAILED(p.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p.haloStaging)))) return false;
+    const UINT increment = p.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    std::unordered_map<pipeline::ComputePass*, UINT> next;
+    UINT staged = 0;
+    for (auto& plan : plans) {
+        auto& pass = *plan.step.pass;
+        UINT& slot = next[&pass];
+        plan.step.srv = slot;
+        for (const auto& v : plan.srvs) {
+            const auto handle = Impl::cpu(p.haloStaging.Get(), increment, staged++);
+            pipeline::makeSrv(p.device, v.resource, v.format, handle);   // null resource: a null view
+            p.device->CopyDescriptorsSimple(1, Impl::cpu(pass.heap.Get(), pass.increment, slot++), handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        plan.step.uav = slot;
+        for (const auto& v : plan.uavs) {
+            const auto handle = Impl::cpu(pass.heap.Get(), pass.increment, slot++);
+            if (v.raw) p.rawUav(v.resource, 4, handle);
+            else pipeline::makeUav(p.device, v.resource, v.format, handle);
+        }
+        p.haloSteps.push_back(std::move(plan.step));
+    }
+    p.haloFieldTexture = field;
+    p.haloAlphaTexture = alpha;
+    p.halo = true;
+    log::info("rife-flow", std::format("halo fix ready: {} dispatches, flow grid {}x{}, half {}x{}, rows {}..{} of {}",
+                                       p.haloSteps.size(), qw, qh, hw, hh, hRowBegin, hRowEnd, hh));
+    return true;
+}
+
+bool RifeFlow::halo() const { return p_->halo; }
+ID3D12Resource* RifeFlow::haloField() const { return p_->halo ? p_->haloFieldTexture : nullptr; }
+ID3D12Resource* RifeFlow::haloAlpha() const { return p_->halo ? p_->haloAlphaTexture : nullptr; }
+
+bool RifeFlow::runHalo(ID3D12GraphicsCommandList* list) {
+    auto& p = *p_;
+    if (!p.ok || !p.halo || !list) return false;
+    for (const auto& s : p.haloSteps) {
+        for (auto* r : s.reads) p.haloTransition(list, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        for (auto* w : s.writes) p.haloTransition(list, w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        s.pass->bind(list, reinterpret_cast<const float*>(s.constants.data()), p.gpu(*s.pass, s.srv).ptr, p.gpu(*s.pass, s.uav).ptr);
+        list->Dispatch(s.groupsX, s.groupsY, 1);
+        for (auto* w : s.writes) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = w;
+            list->ResourceBarrier(1, &b);
+        }
+    }
+    p.haloTransition(list, p.haloFieldTexture, D3D12_RESOURCE_STATE_COMMON);
+    p.haloTransition(list, p.haloAlphaTexture, D3D12_RESOURCE_STATE_COMMON);
+    return true;
+}
+
 bool RifeFlow::ready() const { return p_->ok; }
 const std::string& RifeFlow::modelName() const { return p_->model; }
 
@@ -811,6 +1015,11 @@ bool RifeFlow::run() { return false; }
 bool RifeFlow::convert(ID3D12GraphicsCommandList*) { return false; }
 bool RifeFlow::enableEdges(ID3D12Resource*, float) { return false; }
 bool RifeFlow::edges() const { return false; }
+bool RifeFlow::enableHalo(float, float) { return false; }
+bool RifeFlow::halo() const { return false; }
+bool RifeFlow::runHalo(ID3D12GraphicsCommandList*) { return false; }
+ID3D12Resource* RifeFlow::haloField() const { return nullptr; }
+ID3D12Resource* RifeFlow::haloAlpha() const { return nullptr; }
 bool RifeFlow::ready() const { return false; }
 const std::string& RifeFlow::modelName() const { return p_->model; }
 void RifeFlow::shutdown() {}

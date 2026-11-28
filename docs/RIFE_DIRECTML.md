@@ -105,6 +105,60 @@ none on the trellis itself. Both shaders were run on the Slang CPU target agains
 the emulation (identical output but one pixel, a floating-point tie). Their GPU
 time is part of `gpuFlowP95Ms`.
 
+#### Halo fix in XeSS's UI layer (`VEYRA_TEST_HALO=1`)
+
+During a fast third-person camera turn (30 fps source, 120-160 work pixels per
+frame), XeSS's generated frame shows a translucent second face / shoulder beside
+the still character. XeSS blends the previous frame fetched along `+g/2` and the
+current frame fetched along `-g/2` (`g` the background motion). On the side where
+the background goes behind the character, the current fetch hits the character.
+XeSS generates and presents the frame itself, so no pass can run after it. The fix
+goes through the UI layer: XeSS composites the premultiplied UI texture onto its
+generated frames only, `final = ui.rgb + (1 - ui.a) * generated` ([XeSS-FG
+developer guide](https://github.com/intel/xess/blob/main/doc/xess_fg_developer_guide_english.md)).
+`EffectExclusion.hlsl` writes there:
+
+- the previous frame alone (`+g/2`) in the covered band;
+- the current frame alone (`-g/2`) in the uncovered band.
+
+The guide does not say whether the UI of frame N goes on the generated frame
+before or after N. This switch assumes before, like `VEYRA_TEST_FG_MASK`. If the
+fix shows up one frame late in game, that assumption is wrong.
+
+The masks come from RIFE's flow and both flow-input frames: 28 dispatches,
+`RifeFlow::enableHalo` / `runHalo`, `Halo*.hlsl`.
+
+1. Grids. Vectors on RIFE's flow grid (1/4). Camera vector = lower median over
+   the rows between the HUD bands; the fix is off below 40 px/frame at 2560 wide.
+   Still pixels (< 35 % of it), opened 3x3.
+2. Background field. A 31x31 mean of the moving vectors on a 1/8 grid: the local
+   background vector with parallax.
+3. Local search (`HaloLocal.hlsl`). On half-size frames, near the still body: the
+   parts the quarter-size flow misses, such as a swinging forearm. Each pixel tries
+   every shift up to 8 half pixels (5x5 mean absolute RGB difference). The pixel
+   counts as character if its best shift explains it half as well as the local
+   background vector (+-2) does, and the error is under .04.
+4. Masks.
+   - Objects are grown by 7.
+   - The character at the middle time is splatted, closed and grown by 8.
+   - Limbs: parts found only by the local search, more than ~16 half pixels from
+     the still body. They are never painted over.
+   - Covered = current object at `-g/4` but not the previous one at `+g/4`;
+     uncovered is the reverse. Neither applies on the middle-time character or in
+     the HUD bands. Feathered 3x3.
+
+Tuned offline (2026-11-28) on OBS captures of the 28/11 « version finale »
+(XeSS 2X, RIFE flow, lean path): 5 character frames during a 160 px/frame turn
+and 3 car frames. On the character frames, the ghost face, shoulder and back are
+gone and the swinging arm and hand stay intact. The car frames are unchanged: the
+car's defect is inside the body. 0.3-0.7 % of the picture changes. The HLSL chain
+(`HALO_CPU`, plain loads instead of the group-shared tiles) was run on the Slang CPU
+target with this exact step list and texture formats. It matches the offline
+reference on all 8 frames (see the commit message). GPU time is part of
+`gpuFlowP95Ms`. It is heavy only during fast turns: elsewhere every tile of the
+local search exits at once. It is not measured yet. With this switch the UI layer
+is also on, even without exclusions.
+
 ### RIFE light (test switch)
 
 `VEYRA_TEST_RIFE_LIGHT=4` (or 2..8; frame generation = RIFE): the backend runs the

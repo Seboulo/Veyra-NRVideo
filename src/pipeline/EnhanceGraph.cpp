@@ -911,6 +911,7 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
         rifeFlowRequested_=true;rifeFlowDivisor_=value[0]==L'2'?2u:4u;
     }
     rifeLean_=rifeFlowRequested_&&testSwitch(L"VEYRA_TEST_RIFE_LEAN");amdOfStale_=false;rifeLeanLogged_=-1;
+    haloRequested_=rifeFlowRequested_&&presentSinkFg()&&testSwitch(L"VEYRA_TEST_HALO");haloValid_=false;
     // VEYRA_TEST_FLOW_NEAR=1: small vectors around zero too. VEYRA_TEST_FLOW_ZERO_BIAS=<cost>:
     // how much better (mean luma difference, 0..1) the zero candidates must match.
     flowNearZero_=flowZeroBias_>0&&testSwitch(L"VEYRA_TEST_FLOW_NEAR");
@@ -1352,7 +1353,7 @@ bool EnhanceGraph::createResources()
         exclusionScratch_=makeTexture(context_.device(),workW_,workH_,outputFormat(),true);
         if(!exclusionScratch_)return false;
     }
-    if(presentSinkFg()&&(desc_.exclusion.enabled||hudProtect_||fgMaskOn_)){
+    if(presentSinkFg()&&(desc_.exclusion.enabled||hudProtect_||fgMaskOn_||haloRequested_)){
         // The UI-only pass binds a spare UAV for the unused real output.
         if(!exclusionScratch_)exclusionScratch_=makeTexture(context_.device(),1,1,outputFormat(),true);
         if(!exclusionScratch_)return false;
@@ -1578,6 +1579,14 @@ bool EnhanceGraph::initNvof()
                     if(rifeFlow_->enableEdges(flowGlobal_?fgGlobalMotion_.Get():nullptr,flowGlobal_?float(workW_)/float(nvofW_):0.f))
                         veyra::log::info("graph",std::format("FG motion: RIFE motion edges at {}x{}, camera candidate {} (VEYRA_TEST_FLOW_RIFE_EDGE)",workW_,workH_,flowGlobal_?"on":"off"));
                     else veyra::log::error("graph","RIFE motion edges unavailable: RIFE's own motion stays in use");
+                }
+                // VEYRA_TEST_HALO=1: the halo fix (second face / ghost limb beside the character on XeSS's
+                // generated frames during fast camera turns). Rows between 16 % and 77 % of the height:
+                // GTA's HUD bands on Sebastien's captures stay untouched.
+                if(haloRequested_){
+                    if(rifeFlow_->enableHalo(230.f/1440.f,1.f-330.f/1440.f))
+                        veyra::log::info("graph","XeSS halo fix on: covered/uncovered bands beside the still character replaced in the UI layer (VEYRA_TEST_HALO)");
+                    else{veyra::log::error("graph","XeSS halo fix unavailable (VEYRA_TEST_HALO)");haloRequested_=false;}
                 }
             }else{veyra::log::error("graph","RIFE flow unavailable: the refined FidelityFX motion stays in use");rifeFlow_.reset();}
         }
@@ -2604,7 +2613,7 @@ bool EnhanceGraph::createComputePasses()
 {
     std::vector<uint8_t> cs;
     if((desc_.exclusion.enabled||exclusionUi_[0])&&(!exclusionPass_.loadShader("EffectExclusion.dxil",cs)||
-       !exclusionPass_.create(context_.device(),cs,kOutputPoolSlots*12+1,4,2,28,1,true)))return false;
+       !exclusionPass_.create(context_.device(),cs,kOutputPoolSlots*12+3,4,2,28,3,true)))return false;
     for(auto& instance:additionalColorInstances_)if(instance&&!instance->createPass(context_.device()))return false;
     for(auto& instance:nodeColorInstances_)if(instance&&!instance->createPass(context_.device()))return false;
     {
@@ -3138,6 +3147,11 @@ bool EnhanceGraph::createViews()
     if(exclusionPass_.heap){
         // t8 (extra table, last slot): FgMask's grid weight, a null view without VEYRA_TEST_FG_MASK.
         if(viewsTex)stagedSrv(fgMaskTex_.Get(),DXGI_FORMAT_R16_FLOAT,exclusionPass_,kOutputPoolSlots*12);
+        // t9, t10: the halo fix's background vectors and weights (VEYRA_TEST_HALO), null views without it.
+        if(viewsTex){
+            stagedSrv(rifeFlow_?rifeFlow_->haloField():nullptr,DXGI_FORMAT_R16G16B16A16_FLOAT,exclusionPass_,kOutputPoolSlots*12+1);
+            stagedSrv(rifeFlow_?rifeFlow_->haloAlpha():nullptr,DXGI_FORMAT_R8G8B8A8_UNORM,exclusionPass_,kOutputPoolSlots*12+2);
+        }
         const unsigned outputs=desc_.exclusion.enabled?kOutputPoolSlots:2;
         for(unsigned output=0;output<outputs;++output){
             auto* enhanced=output<2?videoFrame_[output].Get():genFrame_[output-2].Get();
@@ -3337,8 +3351,11 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
     auto* held=videoFrame_[generated?rawParity:1-rawParity].Get();
     const bool overlayHud=hudProtect_&&ui;
     const bool masked=ui&&fgMaskOn_&&fgMaskValid_;
+    ID3D12Resource* haloField=rifeFlow_?rifeFlow_->haloField():nullptr;
+    ID3D12Resource* haloAlpha=rifeFlow_?rifeFlow_->haloAlpha():nullptr;
+    const bool halo=ui&&!generated&&historyValid&&haloValid_&&haloField&&haloAlpha;
     const unsigned flags=(ui?1u:0u)|(generated?2u:0u)|(desc_.exclusion.enabled?4u:0u)|
-                         (overlayHud?8u:0u)|(historyValid?16u:0u)|(masked?32u:0u);
+                         (overlayHud?8u:0u)|(historyValid?16u:0u)|(masked?32u:0u)|(halo?64u:0u);
     constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     constexpr auto common=D3D12_RESOURCE_STATE_COMMON;
@@ -3363,6 +3380,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
     }
     const auto base=(output*2+rawParity)*6;
     if(masked)tracker_.transition(list,fgMaskTex_.Get(),read);
+    if(halo){tracker_.transition(list,haloField,read);tracker_.transition(list,haloAlpha,read);}
     exclusionPass_.bind(list,constants,gpuHandleOf(exclusionPass_,base).ptr,gpuHandleOf(exclusionPass_,base+4).ptr,gpuHandleOf(exclusionPass_,kOutputPoolSlots*12).ptr);
     list->Dispatch((workW_+15)/16,(workH_+15)/16,1);
     if(generated){
@@ -3378,6 +3396,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
     if(historyValid)tracker_.transition(list,held,common);
     if(ui)tracker_.transition(list,exclusionUi_[rawParity].Get(),common);
     if(masked)tracker_.transition(list,fgMaskTex_.Get(),common);
+    if(halo){tracker_.transition(list,haloField,common);tracker_.transition(list,haloAlpha,common);}
 }
 
 bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId, const ColorDescription* color, const HardwareSurfaceInput* hardwareSurface, bool retainReferences, const FgAdmission& admitFg, unsigned previewMultiplier, bool pausedResidualRefresh, const std::function<void()>& previewCheckpoint, const AVFrame* doviEl, const DoviP7Constants* doviP7)
@@ -4265,6 +4284,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     cpuTrace.mark("flowFinish");
     // A frame without flow breaks the temporal candidate's continuity.
     if(!haveFlow)fgFlowHistoryValid_=false;
+    haloValid_=false;   // set again below when this frame's halo masks are computed
     if(previewCheckpoint&&!reset)previewCheckpoint();
     if(haveFlow){
         auto adapt=[&](ID3D12Resource* output,uint32_t w,uint32_t h,uint32_t descriptor){
@@ -4296,7 +4316,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                     if(flowGlobal_)tracker_.transition(list,fgGlobalMotion_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 }
                 if(!rifeFlow_->convert(list))return false;
-                if(edges){
+                // Halo fix (VEYRA_TEST_HALO): masks for EffectExclusion from RIFE's flow and both
+                // flow-input frames; counted in the flow GPU time below.
+                if(rifeFlow_->halo()){
+                    tracker_.transition(list,nvofInA_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    tracker_.transition(list,nvofInB_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    haloValid_=rifeFlow_->runHalo(list);
+                }
+                if(edges||rifeFlow_->halo()){
                     tracker_.transition(list,nvofInA_.Get(),D3D12_RESOURCE_STATE_COMMON);
                     tracker_.transition(list,nvofInB_.Get(),D3D12_RESOURCE_STATE_COMMON);
                 }

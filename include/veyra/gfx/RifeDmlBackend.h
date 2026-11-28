@@ -92,6 +92,17 @@ public:
     // motion in UNORDERED_ACCESS; with edges, also previous, current and the histogram in
     // NON_PIXEL_SHADER_RESOURCE.
     bool convert(ID3D12GraphicsCommandList*);
+    // Optional, once after initialize() (VEYRA_TEST_HALO), with previous/current at the motion size:
+    // the halo fix for XeSS's generated frames beside a still character during fast camera turns
+    // (Halo*.hlsl). Rows whose centre lies between hudTop and hudBottom (fractions of the height)
+    // are corrected; the HUD bands are left alone.
+    bool enableHalo(float hudTop, float hudBottom);
+    bool halo() const;
+    // After convert(), previous and current in NON_PIXEL_SHADER_RESOURCE. Leaves haloField() and
+    // haloAlpha() in COMMON; EffectExclusion lays the fix into XeSS's UI layer from them.
+    bool runHalo(ID3D12GraphicsCommandList*);
+    ID3D12Resource* haloField() const;   // 1/8 of the motion size, R16G16B16A16_FLOAT: xy background vector
+    ID3D12Resource* haloAlpha() const;   // half the motion size, R8G8B8A8_UNORM: x covered, y uncovered weight
     bool ready() const;
     const std::string& modelName() const;
     void shutdown();
