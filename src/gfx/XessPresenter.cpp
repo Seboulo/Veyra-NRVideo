@@ -217,6 +217,14 @@ bool XessPresenter::bindSwapChain(ID3D12CommandQueue* queue,IDXGIFactory2* facto
     if(!p.check(p.xefgSwapChainD3D12InitFromSwapChainDescFn(p.fg,window,&desc,nullptr,queue,factory,&init),"Init",true))return false;
     }
     if(p.requestedGenerated>0&&!p.check(p.xefgSwapChainSetNumInterpolatedFramesFn(p.fg,p.requestedGenerated),"SetNumInterpolatedFrames",true))return false;
+    // VEYRA_TEST_XESS_UI=1: the SDK (3.0+) interpolates the UI unless composition is switched on,
+    // so the UI layer and HUD-less color tagged by tag() are otherwise only hints to the model.
+    if(wchar_t ui[4]{};GetEnvironmentVariableW(L"VEYRA_TEST_XESS_UI",ui,4)&&ui[0]==L'1'){
+        const auto setUi=reinterpret_cast<decltype(&xefgSwapChainSetUiCompositionState)>(GetProcAddress(p.fgDll,"xefgSwapChainSetUiCompositionState"));
+        if(!setUi)log::warn("xess-fg","UI composition unavailable in this runtime");
+        else if(p.check(setUi(p.fg,XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED),"SetUiCompositionState",true))
+            log::info("xess-fg","UI composition on (VEYRA_TEST_XESS_UI)");
+    }
     // Test-only (frame-generation quality experiments): present only interpolated
     // frames so a screen capture can score them. The product never sets this.
     if(GetEnvironmentVariableW(L"VEYRA_TEST_XESS_ONLY_INTERPOLATED",nullptr,0)>0){
